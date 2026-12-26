@@ -4,32 +4,41 @@ import { supabase, isSupabaseConfigured } from '../lib/supabase'
 
 const STORAGE_KEY = 'wedding_wishes_data'
 
-const DEFAULT_WISHES: Wish[] = [
-  {
-    id: '1',
-    name: 'Dimas Pratama',
-    message: 'Selamat menempuh hidup baru Ahmad & Putri! Semoga sakinah mawaddah warahmah selamanya.',
-    createdAt: 'Baru saja'
-  },
-  {
-    id: '2',
-    name: 'Siti Aisyah',
-    message: 'Happy wedding! Bahagia selalu sampai kakek nenek ya.',
-    createdAt: '1 jam yang lalu'
+type WishRow = {
+  id: number | string
+  name: string
+  message: string
+  created_at?: string
+}
+
+function mapWish(row: WishRow): Wish {
+  return {
+    id: String(row.id),
+    name: row.name,
+    message: row.message,
+    createdAt: formatRelativeTime(row.created_at)
   }
-]
+}
 
 function getLocalWishes(): Wish[] {
   try {
     const stored = localStorage.getItem(STORAGE_KEY)
     if (stored) {
       const parsed = JSON.parse(stored)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      if (Array.isArray(parsed)) return parsed as Wish[]
     }
   } catch {
     // ignore
   }
-  return DEFAULT_WISHES
+  return []
+}
+
+function saveLocalWishes(wishes: Wish[]) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(wishes))
+  } catch {
+    // ignore
+  }
 }
 
 function formatRelativeTime(dateStr?: string) {
@@ -44,10 +53,16 @@ function formatRelativeTime(dateStr?: string) {
   return `${days} hr lalu`
 }
 
+function mergeWish(list: Wish[], wish: Wish) {
+  if (list.some((item) => item.id === wish.id)) return list
+  return [wish, ...list]
+}
+
 export function useWishes() {
-  const [wishes, setWishes] = useState<Wish[]>(getLocalWishes)
+  const [wishes, setWishes] = useState<Wish[]>(() => (isSupabaseConfigured ? [] : getLocalWishes()))
   const [isLoading, setIsLoading] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     const client = supabase
@@ -58,30 +73,29 @@ export function useWishes() {
 
     const fetchWishes = async () => {
       setIsLoading(true)
+      setError(null)
       try {
-        const { data, error } = await client
+        const { data, error: fetchError } = await client
           .from('wishes')
-          .select('*')
+          .select('id,name,message,created_at')
           .order('created_at', { ascending: false })
 
-        if (error) {
-          console.warn('Supabase fetch failed, fallback to local:', error.message)
-          setWishes(getLocalWishes())
-        } else if (data && data.length > 0) {
-          setWishes(
-            data.map((item) => ({
-              id: String(item.id),
-              name: item.name,
-              message: item.message,
-              createdAt: formatRelativeTime(item.created_at)
-            }))
-          )
-        } else {
-          setWishes(getLocalWishes())
+        if (fetchError) {
+          console.warn('Supabase fetch failed:', fetchError.message)
+          setError('Gagal memuat ucapan dari server.')
+          const cached = getLocalWishes()
+          if (cached.length > 0) setWishes(cached)
+          return
         }
+
+        const mapped = (data ?? []).map((item) => mapWish(item as WishRow))
+        setWishes(mapped)
+        saveLocalWishes(mapped)
       } catch (err) {
-        console.warn('Network error, fallback to local wishes:', err)
-        setWishes(getLocalWishes())
+        console.warn('Network error:', err)
+        setError('Gagal memuat ucapan dari server.')
+        const cached = getLocalWishes()
+        if (cached.length > 0) setWishes(cached)
       } finally {
         setIsLoading(false)
       }
@@ -89,23 +103,18 @@ export function useWishes() {
 
     fetchWishes()
 
-    // Realtime listener
     const channel = client
       .channel('public:wishes')
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'wishes' },
         (payload) => {
-          const newRow = payload.new as { id: number; name: string; message: string; created_at: string }
-          setWishes((prev) => [
-            {
-              id: String(newRow.id),
-              name: newRow.name,
-              message: newRow.message,
-              createdAt: 'Baru saja'
-            },
-            ...prev
-          ])
+          const row = payload.new as WishRow
+          setWishes((prev) => {
+            const next = mergeWish(prev, mapWish(row))
+            saveLocalWishes(next)
+            return next
+          })
         }
       )
       .subscribe()
@@ -117,40 +126,50 @@ export function useWishes() {
 
   const addWish = async (name: string, message: string) => {
     const client = supabase
-    const localNewWish: Wish = {
-      id: Date.now().toString(),
-      name,
-      message,
-      createdAt: 'Baru saja'
-    }
-
-    // Selalu simpan ke local state terlebih dahulu agar user langsung melihat responnya
-    const updated = [localNewWish, ...wishes]
-    setWishes(updated)
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(updated))
-    } catch {
-      // ignore
-    }
+    const trimmedName = name.trim()
+    const trimmedMessage = message.trim()
+    if (!trimmedName || !trimmedMessage) return false
 
     if (!isSupabaseConfigured || !client) {
+      const localWish: Wish = {
+        id: Date.now().toString(),
+        name: trimmedName,
+        message: trimmedMessage,
+        createdAt: 'Baru saja'
+      }
+      const next = [localWish, ...wishes]
+      setWishes(next)
+      saveLocalWishes(next)
       return true
     }
 
     try {
       setIsSubmitting(true)
-      const { error } = await client.from('wishes').insert([{ name, message }])
-      if (error) {
-        console.warn('Gagal insert ke Supabase:', error.message)
+      setError(null)
+      const { data, error: insertError } = await client
+        .from('wishes')
+        .insert([{ name: trimmedName, message: trimmedMessage }])
+        .select('id,name,message,created_at')
+        .single()
+
+      if (insertError) throw insertError
+
+      if (data) {
+        setWishes((prev) => {
+          const next = mergeWish(prev, mapWish(data as WishRow))
+          saveLocalWishes(next)
+          return next
+        })
       }
       return true
     } catch (err) {
-      console.warn('Gagal insert ke Supabase:', err)
-      return true
+      console.warn('Gagal kirim ucapan:', err)
+      setError('Gagal mengirim ucapan. Coba lagi.')
+      return false
     } finally {
       setIsSubmitting(false)
     }
   }
 
-  return { wishes, addWish, isLoading, isSubmitting }
+  return { wishes, addWish, isLoading, isSubmitting, error }
 }

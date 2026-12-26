@@ -6,7 +6,7 @@ import { useWishes } from '../hooks/useWishes'
 import { SundaCornerOrnament } from './SundaOrnaments'
 
 export function Wishes() {
-  const { wishes, addWish, isSubmitting } = useWishes()
+  const { wishes, addWish, isSubmitting, isLoading, error } = useWishes()
   const [name, setName] = useState('')
   const [message, setMessage] = useState('')
 
@@ -114,6 +114,17 @@ export function Wishes() {
 
       {/* List Ucapan */}
       <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1 no-scrollbar">
+        {error && (
+          <p className="text-center text-[11px] text-rose-600 py-1">{error}</p>
+        )}
+
+        {isLoading && wishes.length === 0 && (
+          <div className="text-center py-6 text-[#A67E77] text-xs flex items-center justify-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>Memuat ucapan...</span>
+          </div>
+        )}
+
         {wishes.map((item) => (
           <motion.div
             key={item.id}
@@ -138,7 +149,7 @@ export function Wishes() {
           </motion.div>
         ))}
 
-        {wishes.length === 0 && (
+        {!isLoading && wishes.length === 0 && !error && (
           <div className="text-center py-6 text-[#A67E77] text-xs flex flex-col items-center">
             <MessageSquareQuote className="w-5 h-5 mb-1 opacity-50" />
             <span>Belum ada ucapan. Jadilah yang pertama mengirimkan doa!</span>
